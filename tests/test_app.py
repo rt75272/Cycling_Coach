@@ -36,6 +36,99 @@ def test_profile_zone2_estimate_and_validation(client, app):
         assert get_db().execute("SELECT weight_kg FROM profile").fetchone()[0] == 70
 
 
+@pytest.mark.parametrize(("power", "expected"), [
+    ({}, None),
+    ({"ftp": "200"}, "111–150 W"),
+    ({"zone2": "131"}, "111–150 W"),
+])
+def test_basic_plan_with_optional_power_on_calendar(client, app, power, expected):
+    response = post(client, "/basic-plan")
+    assert b"Save your profile before generating a plan." in response.data
+    response = post(client, "/profile", hours_per_week="6", **power)
+    assert b"Profile saved." in response.data
+    response = post(client, "/basic-plan")
+    page = response.get_data(as_text=True)
+    assert "Generated" in page
+    with app.app_context():
+        db = get_db()
+        profile = db.execute("SELECT * FROM profile").fetchone()
+        assert profile["height_cm"] is None and profile["weight_kg"] is None
+        rides = db.execute("SELECT * FROM rides WHERE generated=1 ORDER BY ride_date").fetchall()
+        assert rides
+        first = rides[0]
+        assert response.request.args["month"] == first["ride_date"][:7]
+        assert date.fromisoformat(rides[-1]["ride_date"]) < date.today() + timedelta(weeks=8)
+    cell = page.split(f'data-date="{first["ride_date"]}"', 1)[1].split("</td>", 1)[0]
+    assert f'data-ride-id="{first["id"]}"' in cell
+    if expected:
+        assert expected in cell
+    else:
+        assert " W" not in cell
+        assert "conversational" in cell
+
+
+def test_restarting_basic_plan_preserves_rides_and_refreshes(client, app):
+    post(client, "/profile", hours_per_week="6", ftp="200")
+    post(client, "/basic-plan")
+    with app.app_context():
+        db = get_db()
+        first = db.execute("SELECT id, ride_date FROM rides WHERE generated=1 ORDER BY ride_date").fetchone()
+    post(client, f"/rides/{first['id']}/complete")
+    post(client, "/rides", ride_date=(date.today() + timedelta(days=1)).isoformat(), title="Manual",
+         status="planned", duration_minutes="30")
+    post(client, "/basic-plan")
+    with app.app_context():
+        db = get_db()
+        assert db.execute("SELECT COUNT(*) FROM basic_plan").fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        assert db.execute("SELECT status FROM rides WHERE id=?", (first["id"],)).fetchone()[0] == "completed"
+        assert db.execute("SELECT COUNT(*) FROM rides WHERE generated=1 AND ride_date=?", (first["ride_date"],)).fetchone()[0] == 1
+        assert db.execute("SELECT COUNT(*) FROM rides WHERE title='Manual'").fetchone()[0] == 1
+    post(client, "/checkin", readiness="unwell")
+    with app.app_context():
+        assert get_db().execute("SELECT COUNT(*) FROM rides WHERE generated=1 AND status='planned'").fetchone()[0] == 0
+
+
+def test_basic_plan_targets_follow_profile_and_finish_is_labeled(client, app):
+    post(client, "/profile", hours_per_week="6")
+    post(client, "/basic-plan")
+    post(client, "/profile", hours_per_week="6", ftp="200")
+    with app.app_context():
+        db = get_db()
+        ride_date = db.execute("SELECT ride_date FROM rides WHERE generated=1 ORDER BY ride_date").fetchone()[0]
+        finish = db.execute("SELECT event_date FROM events JOIN basic_plan ON events.id=basic_plan.event_id").fetchone()[0]
+    page = client.get(f"/?month={ride_date[:7]}").get_data(as_text=True)
+    cell = page.split(f'data-date="{ride_date}"', 1)[1].split("</td>", 1)[0]
+    assert "111–150 W" in cell
+    page = client.get(f"/?month={finish[:7]}").get_data(as_text=True)
+    cell = page.split(f'data-date="{finish}"', 1)[1].split("</td>", 1)[0]
+    assert "PLAN FINISH" in cell
+    post(client, "/profile", hours_per_week="6")
+    page = client.get(f"/?month={ride_date[:7]}").get_data(as_text=True)
+    cell = page.split(f'data-date="{ride_date}"', 1)[1].split("</td>", 1)[0]
+    assert "111–150 W" not in cell
+
+
+def test_existing_profile_migrates_to_optional_fields(tmp_path):
+    path = tmp_path / "old-profile.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.executescript("""
+            CREATE TABLE profile (id INTEGER PRIMARY KEY, height_cm REAL NOT NULL, weight_kg REAL NOT NULL,
+                ftp INTEGER NOT NULL, ftp_source TEXT NOT NULL, zone2 INTEGER, hours_per_week REAL NOT NULL);
+            INSERT INTO profile VALUES (1, 175, 70, 200, 'FTP entered directly', NULL, 6);
+        """)
+    app = create_app({"TESTING": True, "DATABASE": str(path), "SECRET_KEY": "test"})
+    client = app.test_client()
+    assert b"200 W FTP" in client.get("/").data
+    response = post(client, "/profile", hours_per_week="4")
+    assert b"Profile saved." in response.data
+    with app.app_context():
+        profile = get_db().execute("SELECT * FROM profile").fetchone()
+        assert profile["height_cm"] is None and profile["weight_kg"] is None and profile["ftp"] is None
+        assert profile["hours_per_week"] == 4
+    create_app({"TESTING": True, "DATABASE": str(path), "SECRET_KEY": "test"})
+
+
 def test_pounds_convert_to_kg_and_override_existing_weight(client, app):
     response = post(client, "/profile", height_cm="175", weight_lb="175", hours_per_week="6", ftp="200")
     assert b'value="79.38"' in response.data
@@ -152,6 +245,39 @@ def test_calendar_month_navigation_and_invalid_months(client):
     assert client.get("/?month=9999-12").status_code == 200
     for month in ("", "2032-13", "2032-2", "0000-01", "oops"):
         assert client.get(f"/?month={month}").status_code == 400
+
+
+@pytest.mark.parametrize(("selected", "status"), [
+    ((date.today() + timedelta(days=80)).isoformat(), "planned"),
+    ((date.today() - timedelta(days=80)).isoformat(), "completed"),
+])
+def test_calendar_date_link_prefills_ride_and_saves_to_selected_day(client, app, selected, status):
+    month = selected[:7]
+    page = client.get(f"/?month={month}").get_data(as_text=True)
+    cell = page.split(f'data-date="{selected}"', 1)[1].split("</td>", 1)[0]
+    assert f'aria-label="Add a ride on {selected}"' in cell
+    assert f'href="/?month={month}&amp;ride_date={selected}#ride-form"' in cell
+    page = client.get(f"/?month={month}&ride_date={selected}").get_data(as_text=True)
+    assert f'name="ride_date" required value="{selected}"' in page
+    assert f'value="{status}" selected' in page
+    response = post(client, "/rides", ride_date=selected, title="Calendar ride",
+                    status=status, duration_minutes="45", notes="My training notes")
+    assert response.request.args["month"] == month
+    cell = response.get_data(as_text=True).split(f'data-date="{selected}"', 1)[1].split("</td>", 1)[0]
+    assert "Calendar ride" in cell and "My training notes" in cell
+    with app.app_context():
+        ride = get_db().execute("SELECT * FROM rides WHERE title='Calendar ride'").fetchone()
+        assert ride["ride_date"] == selected and ride["status"] == status
+
+
+def test_selected_calendar_date_is_validated_and_kept_after_ride_error(client):
+    for selected in ("", "2032-02-30", "20320229", "2032-2-29"):
+        assert client.get(f"/?ride_date={selected}").status_code == 400
+    response = post(client, "/rides", ride_date="2032-02-29", title="Ride",
+                    status="planned", duration_minutes="0")
+    assert b"Duration must be between" in response.data
+    assert response.request.args["ride_date"] == "2032-02-29"
+    assert b'name="ride_date" required value="2032-02-29"' in response.data
 
 
 def test_calendar_shows_overlapping_rides_and_event_on_same_day(client, app):

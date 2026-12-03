@@ -149,7 +149,7 @@ def create_app(test_config=None):
                     continue
                 if item["title"] == "Tempo intervals" and item["duration_minutes"] < 40:
                     item.update(title="Easy endurance", zone="Zone 2",
-                                notes="Keep the effort easy; shorten or skip if fatigued.")
+                                notes="Keep the effort easy and conversational; shorten or skip if fatigued.")
                 used[week] += item["duration_minutes"]
                 sessions.append(item)
             db.executemany(
@@ -168,6 +168,16 @@ def create_app(test_config=None):
     @app.get("/")
     def index():
         today = date.today()
+        ride_date_arg = request.args.get("ride_date")
+        if ride_date_arg is None:
+            selected_ride_date = today
+        else:
+            try:
+                selected_ride_date = date.fromisoformat(ride_date_arg)
+                if selected_ride_date.isoformat() != ride_date_arg:
+                    raise ValueError
+            except ValueError:
+                abort(400, "Invalid ride date. Use YYYY-MM-DD.")
         month_arg = request.args.get("month")
         if month_arg is None:
             month = today.replace(day=1)
@@ -182,8 +192,10 @@ def create_app(test_config=None):
         db = get_db()
         profile = db.execute("SELECT * FROM profile WHERE id = 1").fetchone()
         events = db.execute(
-            "SELECT events.*, active_plans.explanation AS plan_explanation, active_plans.updated_on AS plan_updated_on FROM events "
-            "LEFT JOIN active_plans ON events.id=active_plans.event_id ORDER BY event_date, events.id"
+            "SELECT events.*, active_plans.explanation AS plan_explanation, active_plans.updated_on AS plan_updated_on, "
+            "basic_plan.event_id IS NOT NULL AS is_basic_plan FROM events "
+            "LEFT JOIN active_plans ON events.id=active_plans.event_id "
+            "LEFT JOIN basic_plan ON events.id=basic_plan.event_id ORDER BY event_date, events.id"
         ).fetchall()
         rides = db.execute(
             "SELECT rides.*, events.name AS event_name, ride_feedback.actual_minutes, ride_feedback.feeling, "
@@ -217,12 +229,17 @@ def create_app(test_config=None):
         following = None if month.year == 9999 and month.month == 12 else (
             date(month.year + 1, 1, 1) if month.month == 12 else date(month.year, month.month + 1, 1)
         ).isoformat()[:7]
+        zones = power_zones(profile["ftp"]) if profile and profile["ftp"] is not None else []
+        targets = {
+            "Zone 2": f'{zones[1]["minimum"]}–{zones[1]["maximum"]} W',
+            "Zones 2–3": f'{zones[1]["minimum"]}–{zones[2]["maximum"]} W',
+        } if zones else {}
         return render_template(
             "index.html", profile=profile, events=events, rides=rides, checkin=checkin,
             past_rides=[ride for ride in rides if ride["ride_date"] < today.isoformat()],
             weeks=weeks, month_title=f"{calendar.month_name[month.month]} {month.year}",
             previous_month=previous, next_month=following, current_month=today.isoformat()[:7],
-            zones=power_zones(profile["ftp"]) if profile else [], today=today.isoformat(),
+            zones=zones, targets=targets, today=today.isoformat(), selected_ride_date=selected_ride_date.isoformat(),
         )
 
     @app.post("/profile")
@@ -235,7 +252,7 @@ def create_app(test_config=None):
             if inches is not None and inches >= 12:
                 raise ValueError("Inches must be less than 12.")
             if feet is None:
-                height = number("height_cm", "Height", 50, 250)
+                height = number("height_cm", "Height", 50, 250, required=False)
             else:
                 height = (feet * 12 + (inches if inches is not None else 0)) * 2.54
                 if not 50 <= height <= 250:
@@ -243,7 +260,7 @@ def create_app(test_config=None):
                 height = round(height, 2)
             weight_lb = number("weight_lb", "Weight in pounds", 0.01, 1000, required=False)
             if weight_lb is None:
-                weight = number("weight_kg", "Weight", 20, 350)
+                weight = number("weight_kg", "Weight", 20, 350, required=False)
             else:
                 weight = weight_lb * 0.45359237
                 if not 20 <= weight <= 350:
@@ -252,14 +269,14 @@ def create_app(test_config=None):
             hours = number("hours_per_week", "Weekly hours", 1, 30)
             ftp = number("ftp", "FTP", 50, 1000, integer=True, required=False)
             zone2 = number("zone2", "Zone 2 power", 33, 655, integer=True, required=False)
-            if ftp is None and zone2 is None:
-                raise ValueError("Enter FTP or a representative zone 2 power.")
-            if ftp is None:
+            if ftp is None and zone2 is not None:
                 ftp = estimate_ftp_from_zone2(zone2)
                 source = f"Estimated from {zone2} W zone 2"
-            else:
+            elif ftp is not None:
                 source = "FTP entered directly"
                 zone2 = None
+            else:
+                source = "Effort-based"
             db = get_db()
             with db:
                 db.execute(
@@ -275,6 +292,29 @@ def create_app(test_config=None):
         except ValueError as exc:
             flash(str(exc), "error")
         return redirect(url_for("index") + "#profile")
+
+    @app.post("/basic-plan")
+    def generate_basic_plan():
+        db = get_db()
+        if db.execute("SELECT 1 FROM profile WHERE id=1").fetchone() is None:
+            flash("Save your profile before generating a plan.", "error")
+            return redirect(url_for("index") + "#profile")
+        today = date.today()
+        finish = today + timedelta(weeks=8)
+        with db:
+            plan = db.execute("SELECT event_id FROM basic_plan WHERE id=1").fetchone()
+            if plan is None:
+                cursor = db.execute("INSERT INTO events (name, event_date) VALUES (?, ?)",
+                                    ("Eight-week training plan finish", finish.isoformat()))
+                event_id = cursor.lastrowid
+                db.execute("INSERT INTO basic_plan (id, event_id) VALUES (1, ?)", (event_id,))
+            else:
+                event_id = plan["event_id"]
+                db.execute("UPDATE events SET event_date=? WHERE id=?", (finish.isoformat(), event_id))
+            db.execute("INSERT OR IGNORE INTO active_plans (event_id) VALUES (?)", (event_id,))
+            sessions, explanation = refresh_active_plans(db, today)[event_id]
+        flash(f"Generated {len(sessions)} sessions for your eight-week plan. {explanation}", "success")
+        return redirect(url_for("index", month=(sessions[0]["date"] if sessions else finish.isoformat())[:7]) + "#calendar")
 
     @app.post("/rides")
     def add_ride():
@@ -305,7 +345,11 @@ def create_app(test_config=None):
             return redirect(url_for("index", month=ride_date.isoformat()[:7]) + "#calendar")
         except ValueError as exc:
             flash(str(exc), "error")
-        return redirect(url_for("index") + "#rides")
+        try:
+            ride_date = date.fromisoformat(request.form.get("ride_date", ""))
+        except ValueError:
+            return redirect(url_for("index") + "#rides")
+        return redirect(url_for("index", month=ride_date.isoformat()[:7], ride_date=ride_date.isoformat()) + "#ride-form")
 
     @app.post("/rides/<int:ride_id>/complete")
     def complete_ride(ride_id):

@@ -25,9 +25,9 @@ def init_db() -> None:
     get_db().executescript("""
         CREATE TABLE IF NOT EXISTS profile (
             id INTEGER PRIMARY KEY CHECK (id = 1),
-            height_cm REAL NOT NULL,
-            weight_kg REAL NOT NULL,
-            ftp INTEGER NOT NULL,
+            height_cm REAL,
+            weight_kg REAL,
+            ftp INTEGER,
             ftp_source TEXT NOT NULL,
             zone2 INTEGER,
             hours_per_week REAL NOT NULL
@@ -68,5 +68,23 @@ def init_db() -> None:
         );
         INSERT OR IGNORE INTO active_plans (event_id)
         SELECT DISTINCT event_id FROM rides WHERE generated = 1 AND event_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS basic_plan (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            event_id INTEGER NOT NULL REFERENCES events(id)
+        );
     """)
-    get_db().commit()
+    db = get_db()
+    columns = {row["name"]: row for row in db.execute("PRAGMA table_info(profile)")}
+    if any(columns[name]["notnull"] for name in ("height_cm", "weight_kg", "ftp")):
+        db.commit()
+        with db:
+            db.execute("BEGIN")
+            db.execute("ALTER TABLE profile RENAME TO profile_old")
+            db.execute("""CREATE TABLE profile (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                height_cm REAL, weight_kg REAL, ftp INTEGER,
+                ftp_source TEXT NOT NULL, zone2 INTEGER, hours_per_week REAL NOT NULL
+            )""")
+            db.execute("INSERT INTO profile SELECT id, height_cm, weight_kg, ftp, ftp_source, zone2, hours_per_week FROM profile_old")
+            db.execute("DROP TABLE profile_old")
+    db.commit()

@@ -109,12 +109,12 @@ def make_plan(event_date: date, today: date, hours_per_week: float, distance_km:
             elif day.weekday() == 1 and not taper and not recovery_week and not (adjustment and adjustment.easy_only):
                 name = "Tempo intervals"
                 zone = "Zones 2–3"
-                detail = "Warm up, then ride 2 × 10 minutes in zone 3 with easy recovery; cool down."
+                detail = "Warm up, then ride 2 × 10 minutes in zone 3 at a moderately hard, steady effort with easy recovery; cool down."
                 fraction = 0.25
             else:
                 name = "Easy endurance"
                 zone = "Zone 2"
-                detail = "Keep the effort easy; shorten or skip if fatigued."
+                detail = "Keep the effort easy and conversational; shorten or skip if fatigued."
                 fraction = 0.25
             if adjustment and adjustment.weekly_minutes is not None:
                 minutes = floor(adjustment.weekly_minutes * fraction * factor / 5) * 5
@@ -130,7 +130,7 @@ def make_plan(event_date: date, today: date, hours_per_week: float, distance_km:
             if name == "Tempo intervals" and minutes < 40:
                 name = "Easy endurance"
                 zone = "Zone 2"
-                detail = "Keep the effort easy; shorten or skip if fatigued."
+                detail = "Keep the effort easy and conversational; shorten or skip if fatigued."
             sessions.append({
                 "date": day.isoformat(),
                 "title": name,

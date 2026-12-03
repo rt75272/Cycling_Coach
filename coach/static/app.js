@@ -32,16 +32,13 @@
   }
 
   function validateChoices() {
-    cm.setCustomValidity(!cm.value && !feet.value && !inches.value ? "Enter your height in centimeters or feet." : "");
     const height = (Number(feet.value) * 12 + Number(inches.value || 0)) * 2.54;
     feet.setCustomValidity(inches.value && !feet.value ? "Enter feet along with inches."
       : feet.value && (height < 50 || height > 250) ? "Height must be between 50 and 250 cm after conversion." : "");
     inches.setCustomValidity(inches.value && Number(inches.value) >= 12 ? "Inches must be less than 12." : "");
-    kg.setCustomValidity(!kg.value && !lb.value ? "Enter your weight in kilograms or pounds." : "");
     const converted = Number(lb.value) * 0.45359237;
     lb.setCustomValidity(lb.value && (converted < 20 || converted > 350)
       ? "Weight must be between 20 and 350 kg after conversion." : "");
-    ftp.setCustomValidity(!ftp.value && !zone2.value ? "Enter FTP or a representative zone 2 power." : "");
   }
 
   function validStep(index) {
@@ -58,9 +55,9 @@
   function updateReview() {
     const height = feet.value
       ? `${((Number(feet.value) * 12 + Number(inches.value || 0)) * 2.54).toFixed(2)} cm (from ${feet.value} ft ${inches.value || 0} in)`
-      : `${cm.value} cm`;
-    const weight = lb.value ? `${(Number(lb.value) * 0.45359237).toFixed(2)} kg (from ${lb.value} lb)` : `${kg.value} kg`;
-    const power = ftp.value ? `${ftp.value} W FTP` : `${zone2.value} W zone 2 (FTP estimated)`;
+      : cm.value ? `${cm.value} cm` : "Not provided";
+    const weight = lb.value ? `${(Number(lb.value) * 0.45359237).toFixed(2)} kg (from ${lb.value} lb)` : kg.value ? `${kg.value} kg` : "Not provided";
+    const power = ftp.value ? `${ftp.value} W FTP` : zone2.value ? `${zone2.value} W zone 2 (FTP estimated)` : "Effort-based";
     const items = [["HEIGHT", height], ["WEIGHT", weight],
       ["RIDE TIME", `${form.elements.hours_per_week.value} hours / week`], ["POWER", power]];
     const review = form.querySelector("#profile-review");
@@ -153,4 +150,10 @@
   rideForm.addEventListener("input", updateRide);
   rideForm.addEventListener("change", updateRide);
   updateRide();
+
+  document.querySelector(".calendar").addEventListener("click", event => {
+    if (event.target.matches("td[data-date]")) {
+      event.target.querySelector(".calendar-day").click();
+    }
+  });
 })();
